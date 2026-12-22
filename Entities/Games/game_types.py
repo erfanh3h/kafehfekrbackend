@@ -50,6 +50,8 @@ class GameTypesEnum(Enum):
             data.remove(cls.COUP)
         if cls.MONOPOLY in data:
             data.remove(cls.MONOPOLY)
+        if cls.QUIZ in data:
+            data.remove(cls.QUIZ)
         return data
 
     @classmethod

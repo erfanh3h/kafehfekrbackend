@@ -10,6 +10,9 @@ from Entities.RewardManagerClass import GameScoreTypesEnum
 from Models.Queuer import QueuerModel
 
 MULTI_RANK_REQUIRED_PLAYERS = 4
+MULTI_RANK_MIN_PLAYERS = 2
+MULTI_RANK_ADAPTIVE_3P_WAIT_SEC = 20.0
+MULTI_RANK_ADAPTIVE_2P_WAIT_SEC = 35.0
 
 _MULTI_RANK_ALIASES = {
     "ludo": GameTypesEnum.LUDO.value,
@@ -42,6 +45,7 @@ class MultiRankQueueSession(BaseQueueSession):
             GameTypesEnum.COUP.value: self.coup_queuers,
             GameTypesEnum.MONOPOLY.value: self.monopoly_queuers,
         }
+        self._queue_join_times: dict[str, float] = {}
         self._lock = threading.Lock()
 
     @staticmethod
@@ -65,9 +69,11 @@ class MultiRankQueueSession(BaseQueueSession):
         return distinct
 
     def _remove_queuer_from_all_locked(self, queuer: QueuerModel) -> None:
+        uid_str = str(queuer.user_id)
         for q_list in self._queues_by_type.values():
             if queuer in q_list:
                 q_list.remove(queuer)
+        self._queue_join_times.pop(uid_str, None)
 
     def find_gamer_from_user_id(self, user_id):
         uid_str = str(user_id)
@@ -121,14 +127,20 @@ class MultiRankQueueSession(BaseQueueSession):
         queue_list, norm_type = self._get_queue_list(game_type)
         if queue_list is None:
             return
+        now = time.monotonic()
+        oldest_wait = 0.0
         with self._lock:
             distinct = self._distinct_queuers(queue_list)
+            if distinct:
+                oldest_wait = max(0.0, now - min(self._queue_join_times.get(str(q.user_id), now) for q in distinct))
         if not distinct:
             return
         status_payload = {
             "game_type": norm_type,
             "queuers_count": min(MULTI_RANK_REQUIRED_PLAYERS, len(distinct)),
             "required_count": MULTI_RANK_REQUIRED_PLAYERS,
+            "min_players": MULTI_RANK_MIN_PLAYERS,
+            "oldest_wait_sec": int(oldest_wait),
             "queuers": [q.to_json() for q in distinct[:MULTI_RANK_REQUIRED_PLAYERS]],
         }
         from Entities.SocketIOManagerClass import send_queue_command
@@ -187,14 +199,28 @@ class MultiRankQueueSession(BaseQueueSession):
 
     def _try_matchmake_once(self) -> bool:
         matches: list[tuple[str, list[QueuerModel]]] = []
+        now = time.monotonic()
         with self._lock:
             for game_type_val, q_list in self._queues_by_type.items():
                 distinct = self._distinct_queuers(q_list)
-                if len(distinct) >= MULTI_RANK_REQUIRED_PLAYERS:
-                    matched = distinct[:MULTI_RANK_REQUIRED_PLAYERS]
+                count = len(distinct)
+                if count < MULTI_RANK_MIN_PLAYERS:
+                    continue
+                oldest_wait = max(0.0, now - min(self._queue_join_times.get(str(q.user_id), now) for q in distinct))
+                match_size = 0
+                if count >= MULTI_RANK_REQUIRED_PLAYERS:
+                    match_size = MULTI_RANK_REQUIRED_PLAYERS
+                elif count == 3 and oldest_wait >= MULTI_RANK_ADAPTIVE_3P_WAIT_SEC:
+                    match_size = 3
+                elif count == 2 and oldest_wait >= MULTI_RANK_ADAPTIVE_2P_WAIT_SEC:
+                    match_size = 2
+                if match_size > 0:
+                    matched = distinct[:match_size]
                     matched_uids = {str(q.user_id) for q in matched}
                     # Mutate in-place so attribute aliases (e.g. self.ludo_queuers) stay synchronized
                     q_list[:] = [q for q in q_list if str(q.user_id) not in matched_uids]
+                    for uid in matched_uids:
+                        self._queue_join_times.pop(uid, None)
                     matches.append((game_type_val, matched))
 
         for game_type_val, matched in matches:
@@ -226,6 +252,7 @@ class MultiRankQueueSession(BaseQueueSession):
             for q_list in self._queues_by_type.values():
                 q_list[:] = [q for q in q_list if str(q.user_id) != uid_str]
             target_list.append(user_data)
+            self._queue_join_times[uid_str] = time.monotonic()
 
         self.broadcast_queue_status(norm_type)
         self._try_matchmake_once()
@@ -238,6 +265,7 @@ class MultiRankQueueSession(BaseQueueSession):
                 for user_data in list(q_list):
                     if socket_id == user_data.socket_id:
                         q_list.remove(user_data)
+                        self._queue_join_times.pop(str(user_data.user_id), None)
                         affected_types.append(game_type_val)
                         break
         for gt in affected_types:

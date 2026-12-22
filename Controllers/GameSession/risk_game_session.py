@@ -192,6 +192,15 @@ class RiskGameSession(BaseMultiplayerGameSession):
         cmd_id = data['id']
         payload = data.get('data') if isinstance(data.get('data'), dict) else data
 
+        try:
+            await self._handle_risk_command(cmd_id, data, payload, gamer_id)
+        except Exception as exc:
+            print(f"[RiskGameSession] Error handling cmd={cmd_id} game_id={self.game_id} gamer={gamer_id}: {exc}")
+            if not self.is_game_finished:
+                self.timer.start(Risk_Turn_Time, self.on_turn_timeout)
+                self._sync_timer_pause_state()
+
+    async def _handle_risk_command(self, cmd_id, data, payload, gamer_id):
         if cmd_id == commands.Draw_Card:
             self._first_turn_started = True
             draw_type = payload.get('draw_type', data.get('draw_type', 3))
