@@ -306,23 +306,28 @@ class RiskAttackHandler:
         if actual_atk_c_loss > 0:
             self.game.return_continent_cards_to_table(self.source_continent, actual_atk_c_loss)
 
-        # 2. Defender casualties: first discard active Army cards; remaining losses surrender Continent cards to center of table
+        # 2. Defender casualties: first discard active Army cards; remaining losses transfer Continent cards TO THE ATTACKER
         def_army_lost = min(self.target_army, def_casualties)
         self.target_army -= def_army_lost
         rem_def_casualties = def_casualties - def_army_lost
         actual_def_c_loss = defender.remove_continent(self.target_continent, rem_def_casualties)
         if actual_def_c_loss > 0:
-            self.game.return_continent_cards_to_table(self.target_continent, actual_def_c_loss)
+            # Official Risk Strike rule: lost defending continent cards are captured directly by the attacker
+            attacker.add_continent(self.target_continent, actual_def_c_loss)
 
         total_atk_loss = atk_army_lost + actual_atk_c_loss
         total_def_loss = def_army_lost + actual_def_c_loss
-        returned_to_table = actual_atk_c_loss + actual_def_c_loss
+        # Only the attacker's surrendered continent cards return to the table deck
+        returned_to_table = actual_atk_c_loss
 
         rem_atk_c = attacker.continents.get(src_c, 0)
         rem_def_c = defender.continents.get(tgt_c, 0)
         conquered = (rem_def_c == 0 and actual_def_c_loss > 0)
 
-        token_events = self.game.update_domination_tokens()
+        token_events = self.game.update_domination_tokens(
+            conquered_continent=tgt_c if actual_def_c_loss > 0 else None,
+            conqueror_idx=self.source_id + 1 if actual_def_c_loss > 0 else None,
+        )
 
         self.game.check_player_eliminations()
         is_ended = self.game.check_game_ended()
@@ -351,7 +356,8 @@ class RiskAttackHandler:
             "attacker_continent_losses": actual_atk_c_loss,
             "defender_continent_losses": actual_def_c_loss,
             "returned_continents_count": returned_to_table,
-            "captured_cards": 0,
+            "captured_cards": actual_def_c_loss,
+            "captured_continent": tgt_c if actual_def_c_loss > 0 else "",
             "conquered": conquered,
             "battle_continues": battle_continues,
             "token_events": token_events,

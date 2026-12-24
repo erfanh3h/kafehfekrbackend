@@ -1,11 +1,13 @@
 """
 Risk Strike AI Bot Game Logic for Cafe Fekr.
-Implements accurate, rulebook-faithful tactical AI for Classic Rank & Lobby matches:
+Implements 3 distinct, rulebook-faithful tactical AI tiers aligned with the real backend engine:
 - Exact analytical Risk Strike dice combat expectation (max 3 attack dice, max 2 defense dice, Canon +1, ties to defender)
-- Win-condition & threat driven Domination Coin race awareness (first to 2 Domination Coins wins)
-- Full offensive AND defensive strategy card play (Backup, Expand, Destroy, Bomb, Spy, Canon, Cancel, Army)
-- Optimal Army commitment (reaching max dice + casualty shield protection) and smart multi-round continuation/stop
-- Readable, natural human-like pacing between sequential actions
+- Official capture rule awareness: defeated defending continent cards transfer DIRECTLY to the attacker (advancing Domination Coins!)
+- Distinct 3-level skill ladder:
+  * Level 1 (Beginner / Casual): simple intuition, mixed draws, misses subtle capture/denial/conservation plays, light noise
+  * Level 2 (Tactical / Classic Rank): full exact dice EV, capture value, smart Cancel/Canon conservation, pass-for-free-strategy economy
+  * Level 3 (Master / Grandmaster): zero noise, lethal capture-to-win detection, Spy/Bomb-before-attack sequencing, hidden-hand risk modeling,
+    match-point shield-walling (up to 4 Army), multi-round Canon play, and endgame deck-exhaustion tempo
 """
 
 import itertools
@@ -13,9 +15,15 @@ import random
 from typing import Any, Dict, List, Optional, Tuple
 
 try:
-    from Bots.games.base_game import BaseGameLogic
+    from .base_game import BaseGameLogic
 except ImportError:
-    from games.base_game import BaseGameLogic
+    try:
+        from Bots.games.base_game import BaseGameLogic
+    except ImportError:
+        try:
+            from bots.games.base_game import BaseGameLogic
+        except ImportError:
+            from games.base_game import BaseGameLogic
 
 
 CONTINENT_ADJACENCY: Dict[str, List[str]] = {
@@ -81,7 +89,6 @@ def expected_round_losses(
     if cached is not None:
         return cached
 
-    # Distribution over sorted descending tuples for attacker & defender
     atk_dist: Dict[Tuple[int, ...], int] = {}
     for roll in itertools.product(range(1, 7), repeat=a_n):
         s = _apply_canon_bonus_tuple(tuple(sorted(roll, reverse=True)), a_c)
@@ -120,9 +127,15 @@ class RiskGameLogic(BaseGameLogic):
         super().__init__(
             game_type="Risk",
             game_type_aliases=["risk", "risk_strike", "riskstrike", "ریسک", "ریسک استرایک"],
-            level=level,
+            level=max(1, min(3, int(level or 2))),
         )
         self.reset()
+
+    def _lvl(self) -> int:
+        try:
+            return max(1, min(3, int(self.level or 2)))
+        except (TypeError, ValueError):
+            return 2
 
     def reset(self):
         self.current_turn: int = 1
@@ -139,17 +152,14 @@ class RiskGameLogic(BaseGameLogic):
         self.attacked_this_turn: bool = False
         self.attacks_this_turn: int = 0
         self.pending_attacker_canon_bonus: int = 0
-        self.canon_played_this_battle: bool = False
+        self.canon_played_this_round: bool = False
         self.continent_deck_count: int = 42
         self.strategy_deck_count: int = 38
         self._pending_action: bool = False
         self._last_event_cmd: str = ""
 
     def get_continuation_delay(self, cmd_id: str = "") -> float:
-        """
-        Provide readable, natural human-like pauses between Risk Strike actions so
-        players clearly watch draws, tactic cards, attacks, and 3D dice rolls unfold.
-        """
+        """Natural human-like pauses between Risk Strike actions."""
         c = cmd_id or self._last_event_cmd
         if c == "RollResult":
             return round(random.uniform(2.1, 2.6), 2)
@@ -174,6 +184,16 @@ class RiskGameLogic(BaseGameLogic):
         if isinstance(priv.get("tokens"), list):
             self.my_tokens = [str(t) for t in priv["tokens"]]
 
+    def _sync_my_from_players_data(self):
+        my_role = self.my_player_num or 2
+        for p in self.players_data:
+            if isinstance(p, dict) and int(p.get("index", 0)) == my_role:
+                if isinstance(p.get("continents"), dict):
+                    for c in ALL_CONTINENTS:
+                        self.my_continents[c] = int(p["continents"].get(c, 0))
+                if isinstance(p.get("tokens"), list):
+                    self.my_tokens = [str(t) for t in p["tokens"]]
+
     def _sync_game_data(self, gd: Dict[str, Any]):
         if not isinstance(gd, dict):
             return
@@ -192,14 +212,7 @@ class RiskGameLogic(BaseGameLogic):
             self.active_player_indexes = [int(x) for x in gd["active_player_indexes"]]
         if isinstance(gd.get("players_data"), list):
             self.players_data = gd["players_data"]
-            my_role = self.my_player_num or 2
-            for p in self.players_data:
-                if isinstance(p, dict) and int(p.get("index", 0)) == my_role:
-                    if isinstance(p.get("continents"), dict):
-                        for c in ALL_CONTINENTS:
-                            self.my_continents[c] = int(p["continents"].get(c, 0))
-                    if isinstance(p.get("tokens"), list):
-                        self.my_tokens = [str(t) for t in p["tokens"]]
+            self._sync_my_from_players_data()
         if "continents" in gd and isinstance(gd.get("continents"), (int, float)):
             self.continent_deck_count = int(gd["continents"])
         if "strategies" in gd and isinstance(gd.get("strategies"), (int, float)):
@@ -264,7 +277,7 @@ class RiskGameLogic(BaseGameLogic):
             self.attacked_this_turn = False
             self.attacks_this_turn = 0
             self.pending_attacker_canon_bonus = 0
-            self.canon_played_this_battle = False
+            self.canon_played_this_round = False
             self.active_attack = None
             if not self.is_game_finished and self.current_turn == my_role:
                 self._pending_action = True
@@ -276,6 +289,7 @@ class RiskGameLogic(BaseGameLogic):
                 self._update_player_global(new_data)
             if isinstance(payload.get("players_data"), list):
                 self.players_data = payload["players_data"]
+            self._sync_my_from_players_data()
             if isinstance(payload.get("tokens"), list):
                 self.free_tokens = [str(t) for t in payload["tokens"]]
             if payload.get("is_game_finished", False):
@@ -307,7 +321,7 @@ class RiskGameLogic(BaseGameLogic):
             tgt_c = str(payload.get("target_continent", "Asia"))
             self.game_state = str(payload.get("game_state", "AttackerArmy"))
             self.attacked_this_turn = True
-            self.canon_played_this_battle = False
+            self.canon_played_this_round = False
             if isinstance(payload.get("active_attack"), dict):
                 self.active_attack = dict(payload["active_attack"])
             else:
@@ -335,25 +349,20 @@ class RiskGameLogic(BaseGameLogic):
             self.game_state = str(payload.get("game_state", "DefenderArmy"))
             if isinstance(payload.get("players_data"), list):
                 self.players_data = payload["players_data"]
+                self._sync_my_from_players_data()
             if isinstance(payload.get("active_attack"), dict):
                 self.active_attack = dict(payload["active_attack"])
             elif self.active_attack is not None:
                 self.active_attack["attacker_army"] = int(payload.get("count", 0))
             if not self.is_game_finished and tgt_id == my_role:
-                self.canon_played_this_battle = False
+                self.canon_played_this_round = False
                 self._pending_action = True
             return True
 
         if cmd_id in ("RollResult", "Attack") and isinstance(payload, dict):
             if isinstance(payload.get("players_data"), list):
                 self.players_data = payload["players_data"]
-                for p in self.players_data:
-                    if isinstance(p, dict) and int(p.get("index", 0)) == my_role:
-                        if isinstance(p.get("continents"), dict):
-                            for c in ALL_CONTINENTS:
-                                self.my_continents[c] = int(p["continents"].get(c, 0))
-                        if isinstance(p.get("tokens"), list):
-                            self.my_tokens = [str(t) for t in p["tokens"]]
+                self._sync_my_from_players_data()
             if isinstance(payload.get("tokens"), list):
                 self.free_tokens = [str(t) for t in payload["tokens"]]
             if payload.get("is_game_finished", False):
@@ -363,7 +372,7 @@ class RiskGameLogic(BaseGameLogic):
                 self._pending_action = False
                 return True
             self.game_state = str(payload.get("game_state", "SelectAction"))
-            self.canon_played_this_battle = False
+            self.canon_played_this_round = False
             if payload.get("battle_continues", False) and self.game_state == "Attack":
                 self.active_attack = {
                     "attacker_id": int(payload.get("attacker_id", self.current_turn)),
@@ -385,13 +394,7 @@ class RiskGameLogic(BaseGameLogic):
         if cmd_id == "StrategyResult" and isinstance(payload, dict):
             if isinstance(payload.get("players_data"), list):
                 self.players_data = payload["players_data"]
-                for p in self.players_data:
-                    if isinstance(p, dict) and int(p.get("index", 0)) == my_role:
-                        if isinstance(p.get("continents"), dict):
-                            for c in ALL_CONTINENTS:
-                                self.my_continents[c] = int(p["continents"].get(c, 0))
-                        if isinstance(p.get("tokens"), list):
-                            self.my_tokens = [str(t) for t in p["tokens"]]
+                self._sync_my_from_players_data()
             if isinstance(payload.get("tokens"), list):
                 self.free_tokens = [str(t) for t in payload["tokens"]]
             if "active_attack" in payload:
@@ -410,13 +413,12 @@ class RiskGameLogic(BaseGameLogic):
             if payload.get("ignore_adjacency") and actor_id == my_role:
                 self.ignore_adjacency = True
             if payload.get("strategy") == "Canon" and actor_id == my_role:
-                self.canon_played_this_battle = True
+                self.canon_played_this_round = True
             self.game_state = str(payload.get("game_state", self.game_state))
             if payload.get("attack_canceled"):
                 self.active_attack = None
                 return True
             if not self.is_game_finished:
-                # Continue acting if it's our SelectAction, AttackerArmy, Attack, OR DefenderArmy step!
                 if self.game_state == "DefenderArmy" and self.active_attack and int(self.active_attack.get("defender_id", 0)) == my_role:
                     self._pending_action = True
                 elif self.current_turn == my_role and self.game_state in ("SelectAction", "AttackerArmy", "Attack"):
@@ -424,8 +426,14 @@ class RiskGameLogic(BaseGameLogic):
             return True
 
         if cmd_id == "PassTurn" and isinstance(payload, dict):
-            if isinstance(payload.get("new_data"), dict):
+            if isinstance(payload.get("players_data"), list):
+                self.players_data = payload["players_data"]
+                self._sync_my_from_players_data()
+            elif isinstance(payload.get("new_data"), dict):
                 self._update_player_global(payload["new_data"])
+                self._sync_my_from_players_data()
+            if isinstance(payload.get("tokens"), list):
+                self.free_tokens = [str(t) for t in payload["tokens"]]
             self._pending_action = False
             return True
 
@@ -484,9 +492,29 @@ class RiskGameLogic(BaseGameLogic):
 
     def _continent_domination_gap(self, conts: Dict[str, Any], tokens: List[str], continent: str) -> int:
         if continent in tokens:
-            return 99  # already dominated by this player
+            return 99
         thresh = DOMINATION_THRESHOLDS.get(continent, 4)
         return max(0, thresh - int(conts.get(continent, 0)))
+
+    def _my_continent_gain_value(self, continent: str) -> float:
+        """
+        Value of capturing 1 card of `continent` into OUR OWN hand (official Risk Strike capture rule!).
+        Capturing the card that completes our 2nd Domination Coin wins the game immediately.
+        """
+        if continent in self.my_tokens:
+            return 14.0  # Already hold the coin; extra card is combat strength only
+        cur = int(self.my_continents.get(continent, 0))
+        thresh = DOMINATION_THRESHOLDS.get(continent, 4)
+        gap_before = max(0, thresh - cur)
+        am_match_point = len(self.my_tokens) >= 1
+        if gap_before == 1:
+            return 280.0 if am_match_point else 165.0  # Instant coin (or instant WIN!)
+        if gap_before == 2:
+            return 110.0 if am_match_point else 78.0
+        if gap_before == 3 and thresh <= 4:
+            return 48.0
+        progress = (cur + 1) / float(max(1, thresh))
+        return 20.0 + progress * 44.0
 
     def _opp_threat_score(self, opp: Dict[str, Any], continent: str) -> float:
         """How dangerous is `opp` holding `continent` right now? Higher = more urgent to disrupt."""
@@ -498,25 +526,22 @@ class RiskGameLogic(BaseGameLogic):
         thresh = DOMINATION_THRESHOLDS.get(continent, 4)
         gap = self._continent_domination_gap(opp_conts, opp_tokens, continent)
         has_token_already = len(opp_tokens) >= 1
-        # Match point: opponent has 1 domination coin and is 1 card away from winning!
         if has_token_already and gap == 1:
-            return 220.0
+            return 240.0
         if gap == 1:
-            return 135.0
+            return 140.0
         if has_token_already and gap == 2:
-            return 95.0
+            return 100.0
         if gap == 2:
-            return 60.0
-        # Progress ratio (prefer low-threshold continents like Australia/SA where each card is 33% of a coin)
+            return 62.0
         progress = cnt / float(max(1, thresh))
-        val = progress * 55.0 + (20.0 if has_token_already else 0.0)
+        val = progress * 56.0 + (22.0 if has_token_already else 0.0)
         if continent in opp_tokens:
-            # Already owns token; taking cards does not remove token unless someone else reaches threshold
             val *= 0.35
         return val
 
     def _my_continent_protection_value(self, continent: str) -> float:
-        """How valuable is it for the bot to protect `continent` from losing cards?"""
+        """How valuable is it for the bot to protect `continent` from being captured by an opponent?"""
         cnt = self.my_continents.get(continent, 0)
         if cnt <= 0:
             return 0.0
@@ -524,17 +549,17 @@ class RiskGameLogic(BaseGameLogic):
         gap = self._continent_domination_gap(self.my_continents, self.my_tokens, continent)
         am_at_match_point = len(self.my_tokens) >= 1
         if gap == 1:
-            return 175.0 if am_at_match_point else 130.0
+            return 190.0 if am_at_match_point else 138.0
         if gap == 2:
-            return 95.0 if am_at_match_point else 70.0
+            return 102.0 if am_at_match_point else 74.0
         if continent in self.my_tokens:
-            # We already hold the coin — cards are mostly combat strength, not coin-risk
             return 22.0 + cnt * 8.0
-        return (cnt / float(max(1, thresh))) * 55.0 + cnt * 6.0
+        return (cnt / float(max(1, thresh))) * 58.0 + cnt * 6.0
 
     def _has_good_adjacent_attack(self) -> bool:
         opponents = self._get_active_opponents()
         my_army = self._count_my_strategy("Army")
+        lvl = self._lvl()
         for src_c, my_cnt in self.my_continents.items():
             if my_cnt <= 0:
                 continue
@@ -548,25 +573,56 @@ class RiskGameLogic(BaseGameLogic):
                         continue
                     def_d = min(2, opp_c)
                     exp_a, exp_d = expected_round_losses(atk_d, def_d, self.pending_attacker_canon_bonus, 0)
-                    if exp_d > exp_a + 0.12 or self._opp_threat_score(opp, tgt_c) >= 120.0:
+                    capture_gain = self._my_continent_gain_value(tgt_c) if lvl >= 2 else 0.0
+                    if exp_d > exp_a + 0.12 or self._opp_threat_score(opp, tgt_c) >= 120.0 or capture_gain >= 140.0:
                         return True
         return False
+
+    def _best_potential_attack_target(self) -> Tuple[float, int, str]:
+        """Returns (best_value, opp_id, tgt_continent) across all currently reachable attacks."""
+        best_val = 0.0
+        best_opp_id = 0
+        best_c = ""
+        opponents = self._get_active_opponents()
+        for src_c, my_cnt in self.my_continents.items():
+            if my_cnt <= 0:
+                continue
+            connected = ALL_CONTINENTS if self.ignore_adjacency else CONTINENT_ADJACENCY.get(src_c, [src_c])
+            for opp in opponents:
+                opp_conts = opp.get("continents", {}) if isinstance(opp.get("continents"), dict) else {}
+                for tgt_c in connected:
+                    if int(opp_conts.get(tgt_c, 0)) <= 0:
+                        continue
+                    v = self._opp_threat_score(opp, tgt_c) + self._my_continent_gain_value(tgt_c) * 0.75
+                    if v > best_val:
+                        best_val = v
+                        best_opp_id = int(opp.get("index", 0))
+                        best_c = tgt_c
+        return best_val, best_opp_id, best_c
 
     def get_legal_moves(self) -> List[Any]:
         if self.is_game_finished:
             return []
         my_role = self.my_player_num or 2
+        lvl = self._lvl()
 
-        # 1. Defender Response Phase (before battle_started): DefenderArmy, Cancel, or Canon!
+        # 1. Defender Response Phase (before battle_started): DefenderArmy, Cancel, or Canon
         if self.game_state == "DefenderArmy" and self.active_attack and not self.active_attack.get("battle_started", False):
             def_id = int(self.active_attack.get("defender_id", 0))
             if def_id == my_role:
                 army_cnt = self._count_my_strategy("Army")
-                max_commit = min(army_cnt, 3)
+                tgt_c = str(self.active_attack.get("target_continent", "Asia"))
+                prot = self._my_continent_protection_value(tgt_c)
+                max_cap = 4 if (lvl >= 3 and prot >= 135.0) else 3
+                max_commit = min(army_cnt, max_cap)
                 moves = [{"action": "defender_army", "count": c} for c in range(0, max_commit + 1)]
                 if self._count_my_strategy("Cancel") > 0:
                     moves.append({"action": "defender_cancel"})
-                if self._count_my_strategy("Canon") > 0 and not self.canon_played_this_battle:
+                if (
+                    self._count_my_strategy("Canon") > 0
+                    and not self.canon_played_this_round
+                    and int(self.active_attack.get("defender_canon_bonus", 0)) == 0
+                ):
                     moves.append({"action": "defender_canon"})
                 return moves
             return []
@@ -585,19 +641,30 @@ class RiskGameLogic(BaseGameLogic):
         # 3. Attacker Army Commitment Phase (before battle_started)
         if self.game_state in ("DeclareAttack", "AttackerArmy") and self.active_attack and not self.active_attack.get("battle_started", False):
             army_cnt = self._count_my_strategy("Army")
-            max_commit = min(army_cnt, 3)
+            tgt_c = str(self.active_attack.get("target_continent", "Asia"))
+            capture_val = self._my_continent_gain_value(tgt_c)
+            max_cap = 4 if (lvl >= 3 and capture_val >= 200.0) else 3
+            max_commit = min(army_cnt, max_cap)
             moves = [{"action": "attacker_army", "count": c} for c in range(0, max_commit + 1)]
-            if self._count_my_strategy("Canon") > 0 and not self.canon_played_this_battle and int(self.active_attack.get("attacker_canon_bonus", 0)) == 0:
+            if (
+                self._count_my_strategy("Canon") > 0
+                and not self.canon_played_this_round
+                and int(self.active_attack.get("attacker_canon_bonus", 0)) == 0
+            ):
                 moves.append({"action": "attacker_canon"})
             return moves
 
-        # 3b. Ongoing Multi-Round Attack Phase (no new Army cards allowed once battle_started)
+        # 3b. Ongoing Multi-Round Attack Phase (no new Army cards allowed; another Canon IS allowed!)
         if self.game_state == "Attack" and self.active_attack:
             moves = [
                 {"action": "continue_attack"},
                 {"action": "stop_attack"},
             ]
-            if self._count_my_strategy("Canon") > 0 and not self.canon_played_this_battle and int(self.active_attack.get("attacker_canon_bonus", 0)) == 0:
+            if (
+                self._count_my_strategy("Canon") > 0
+                and not self.canon_played_this_round
+                and int(self.active_attack.get("attacker_canon_bonus", 0)) == 0
+            ):
                 moves.append({"action": "attacker_canon"})
             return moves
 
@@ -626,7 +693,6 @@ class RiskGameLogic(BaseGameLogic):
                                     "target_index": opp_id,
                                 })
 
-            # Non-reactive Strategy cards (respect continent deck availability!)
             if self._count_my_strategy("Backup") > 0 and self.continent_deck_count > 0:
                 moves.append({"action": "strategy", "strategy": "Backup"})
             if self._count_my_strategy("Expand") > 0 and not self.ignore_adjacency and not self.attacked_this_turn:
@@ -655,6 +721,9 @@ class RiskGameLogic(BaseGameLogic):
                     for c, cnt in opp_conts.items():
                         if int(cnt) > 0:
                             sc = self._opp_threat_score(p, c)
+                            # Extra denial weight when opponent only holds 1 card of a continent we're close to contesting
+                            if lvl >= 3 and int(cnt) == 1 and len(p.get("tokens", [])) >= 1:
+                                sc += 18.0
                             if sc > best_destroy_score:
                                 best_destroy_score = sc
                                 best_destroy = {
@@ -676,7 +745,7 @@ class RiskGameLogic(BaseGameLogic):
                         has_c = sum(int(v) for v in opp_conts.values()) > 0
                         s_cnt = int(p.get("strategies_count", 0))
                         if has_c or s_cnt > 0:
-                            t_sc = len(p.get("tokens", [])) * 40.0 + s_cnt * 18.0 + sum(int(v) for v in opp_conts.values()) * 4.0
+                            t_sc = len(p.get("tokens", [])) * 45.0 + s_cnt * (24.0 if strat == "Spy" else 20.0) + sum(int(v) for v in opp_conts.values()) * 4.0
                             if t_sc > best_opp_score:
                                 best_opp_score = t_sc
                                 best_opp = opp_id
@@ -703,6 +772,7 @@ class RiskGameLogic(BaseGameLogic):
         return False
 
     def _score_move(self, move: Dict[str, Any]) -> float:
+        lvl = self._lvl()
         act = move.get("action")
         my_total_c = sum(self.my_continents.values())
         my_army_cnt = self._count_my_strategy("Army")
@@ -718,19 +788,23 @@ class RiskGameLogic(BaseGameLogic):
             has_defense_card = (self._count_my_strategy("Cancel") > 0 or my_army_cnt >= 1)
             likely_to_attack = self._has_good_adjacent_attack()
 
+            if lvl == 1:
+                # Casual: mostly favors balanced mixed draw, occasionally picks 2 continents
+                return {3: 88.0, 1: 76.0, 2: 64.0}.get(dt, 70.0)
+
             if dt == 1:  # 2 Continents
                 if self.continent_deck_count <= 0:
-                    return 30.0
-                score = 86.0
+                    return 25.0
+                score = 88.0
                 if min_my_gap <= 1:
-                    score += 58.0  # One card from a Domination Coin!
+                    score += 65.0 if lvl == 3 else 56.0
                 elif min_my_gap <= 2:
-                    score += 42.0  # Push for domination coin!
+                    score += 46.0 if lvl == 3 else 38.0
                 if my_total_c <= 4:
                     score += 28.0
                 if not likely_to_attack:
                     # Pro economy: draw 2 continents + pass for 1 free strategy = 3 cards!
-                    score += 18.0
+                    score += 26.0 if lvl == 3 else 18.0
                 if not has_defense_card and my_total_c >= 5 and min_my_gap >= 2:
                     score -= 22.0
                 return score
@@ -739,16 +813,16 @@ class RiskGameLogic(BaseGameLogic):
                 if my_strat_cnt <= 2:
                     score += 18.0
                 if not has_defense_card and my_total_c >= 4:
-                    score += 16.0
+                    score += 18.0
                 if min_my_gap <= 1:
-                    score -= 10.0
+                    score -= 14.0
                 return score
             else:  # 2 Strategies
-                score = 52.0
+                score = 50.0
                 if my_strat_cnt <= 1 and my_total_c >= 6 and min_my_gap >= 3:
-                    score += 42.0
+                    score += 44.0
                 if not has_defense_card and my_total_c >= 7:
-                    score += 20.0
+                    score += 22.0
                 return score
 
         # ---- 2. DEFENDER PHASE ----
@@ -765,45 +839,56 @@ class RiskGameLogic(BaseGameLogic):
             atk_dice = min(3, max(1, atk_cards + atk_army))
             def_cards = max(1, self.my_continents.get(tgt_c, 1))
             prot_val = self._my_continent_protection_value(tgt_c)
+            # In Risk Strike, attacker CAPTURES our lost card into their own hand — check attacker's gain threat too!
+            atk_conts = atk_p.get("continents", {}) if isinstance(atk_p.get("continents"), dict) else {}
+            atk_tokens = atk_p.get("tokens", []) if isinstance(atk_p.get("tokens"), list) else []
+            atk_gap = self._continent_domination_gap(atk_conts, atk_tokens, tgt_c)
+            atk_lethal_capture = (atk_gap == 1 and len(atk_tokens) >= 1)
+            if lvl >= 3:
+                if atk_lethal_capture:
+                    prot_val = max(prot_val, 300.0)  # Losing this card LOSES THE MATCH!
+                elif atk_gap == 1:
+                    prot_val = max(prot_val, 165.0)
             is_last_continent = (my_total_c <= def_cards and def_cards <= 2)
 
             if act == "defender_cancel":
-                # Cancel is precious! Save it for high-value defenses or overwhelming assaults
+                if lvl == 1:
+                    # Casual sometimes burns Cancel early even on mediocre attacks
+                    return 125.0 if atk_dice >= 2 else 65.0
+                if atk_lethal_capture:
+                    return 280.0
                 if prot_val >= 115.0 and (atk_dice >= 2 or atk_canon > 0):
-                    return 190.0
+                    return 200.0
                 if is_last_continent and atk_dice >= 2:
-                    return 165.0
-                if prot_val >= 70.0 and (atk_dice >= 3 or atk_army >= 1 or atk_canon > 0):
-                    return 155.0
+                    return 168.0
+                if prot_val >= 72.0 and (atk_dice >= 3 or atk_army >= 1 or atk_canon > 0):
+                    return 158.0
                 if atk_army >= 2 or atk_canon >= 1:
-                    return 135.0
-                # Don't waste Cancel on low-value 1-card Asia stack vs weak attack
-                return 35.0
+                    return 138.0
+                return 28.0
 
             if act == "defender_canon":
-                # Playing Canon gives +1 to highest defense die (huge edge since defender wins ties!)
                 if def_canon > 0:
                     return -10.0
-                if prot_val >= 65.0 and atk_dice >= 2:
-                    return 145.0
+                if lvl == 1:
+                    return 96.0 if atk_dice >= 2 else 50.0
+                if atk_lethal_capture or (prot_val >= 65.0 and atk_dice >= 2):
+                    return 165.0 if atk_lethal_capture else 148.0
                 if def_cards >= 2 and atk_dice >= 3:
-                    return 130.0
-                return 42.0
+                    return 132.0
+                return 40.0
 
             if act == "defender_army":
                 cnt = int(move.get("count", 0))
                 def_dice = min(2, def_cards + cnt)
                 exp_a, exp_d = expected_round_losses(atk_dice, def_dice, atk_canon, def_canon)
-                # Value of preventing continent losses (extra Army cards beyond 2 dice still absorb casualties as shields!)
-                shield_benefit = min(cnt, exp_d) * (prot_val * 0.45)
-                # Base combat swing value
-                combat_val = (exp_a - exp_d) * 55.0
-                # Cost of spending each Army card
-                card_cost = cnt * (24.0 if my_army_cnt <= 2 else 15.0)
-                # Bonus for reaching 2 defense dice against 2+ attack dice
-                reach_2d_bonus = 34.0 if (def_cards == 1 and cnt == 1 and atk_dice >= 2) else 0.0
-                # Penalize over-committing more than 2 armies unless defending a critical stack
-                over_pen = max(0, cnt - 1) * (22.0 if prot_val < 90.0 else 6.0)
+                if lvl == 1:
+                    return 75.0 + (exp_a - exp_d) * 38.0 - cnt * 18.0 + (22.0 if def_cards == 1 and cnt == 1 else 0.0)
+                shield_benefit = min(cnt, exp_d) * (prot_val * (0.50 if lvl == 3 else 0.45))
+                combat_val = (exp_a - exp_d) * 56.0
+                card_cost = cnt * (22.0 if my_army_cnt <= 2 else 14.0)
+                reach_2d_bonus = 36.0 if (def_cards == 1 and cnt == 1 and atk_dice >= 2) else 0.0
+                over_pen = max(0, cnt - 1) * (24.0 if prot_val < 95.0 else (2.0 if atk_lethal_capture else 6.0))
                 return 75.0 + combat_val + shield_benefit + reach_2d_bonus - card_cost - over_pen
 
         # ---- 3. ATTACKER ARMY COMMITMENT & COMBAT CANON ----
@@ -816,30 +901,35 @@ class RiskGameLogic(BaseGameLogic):
             def_p = self._get_player_dict(def_id)
             def_cards = max(1, int((def_p.get("continents") or {}).get(tgt_c, 1)))
             def_strat_cnt = int(def_p.get("strategies_count", 0))
-            est_def_dice = min(2, def_cards + (1 if (def_cards == 1 and def_strat_cnt >= 2) else 0))
+            est_def_dice = min(2, def_cards + (1 if (def_cards == 1 and def_strat_cnt >= 2 and lvl >= 2) else 0))
             threat = self._opp_threat_score(def_p, tgt_c)
+            capture_val = self._my_continent_gain_value(tgt_c) if lvl >= 2 else 0.0
             atk_canon = int(atk.get("attacker_canon_bonus", 0))
 
             if act == "attacker_canon":
                 if atk_canon > 0:
                     return -10.0
-                # High value when rolling against 2 defense dice or disrupting a threatened opponent
-                if threat >= 95.0 or (est_def_dice >= 2 and atk_p_cards + my_army_cnt >= 2):
-                    return 155.0
-                return 48.0
+                if lvl == 1:
+                    return 95.0 if est_def_dice >= 2 else 55.0
+                if capture_val >= 200.0:
+                    return 220.0  # Use Canon to seal a match-winning capture!
+                if threat >= 95.0 or capture_val >= 120.0 or (est_def_dice >= 2 and atk_p_cards + my_army_cnt >= 2):
+                    return 160.0
+                return 45.0
 
             if act == "attacker_army":
                 cnt = int(move.get("count", 0))
                 atk_dice = min(3, atk_p_cards + cnt)
                 exp_a, exp_d = expected_round_losses(atk_dice, est_def_dice, atk_canon, 0)
-                # Shield value of committed armies protecting our source continent
+                if lvl == 1:
+                    return 70.0 + (exp_d - exp_a) * 40.0 - cnt * 18.0
                 src_prot = self._my_continent_protection_value(src_c)
-                shield_val = min(cnt, exp_a) * (src_prot * 0.35)
-                combat_val = (exp_d * (58.0 + threat * 0.25)) - (exp_a * (46.0 + src_prot * 0.2))
-                card_cost = cnt * (22.0 if my_army_cnt <= 2 else 14.0)
-                # Extra penalty for wasting armies beyond 3 dice when facing a weak 1-card defender
+                shield_val = min(cnt, exp_a) * (src_prot * 0.36)
+                reward_per_hit = 58.0 + threat * 0.25 + capture_val * (0.34 if lvl == 3 else 0.22)
+                combat_val = (exp_d * reward_per_hit) - (exp_a * (46.0 + src_prot * 0.22))
+                card_cost = cnt * (20.0 if my_army_cnt <= 2 else 13.0)
                 wasted = max(0, (atk_p_cards + cnt) - 3)
-                waste_pen = wasted * (28.0 if def_cards <= 1 and src_prot < 90.0 else 10.0)
+                waste_pen = wasted * (28.0 if def_cards <= 1 and src_prot < 90.0 and capture_val < 200.0 else 8.0)
                 return 70.0 + combat_val + shield_val - card_cost - waste_pen
 
         # ---- 4. MULTI-ROUND CONTINUATION (`Attack`) ----
@@ -859,18 +949,21 @@ class RiskGameLogic(BaseGameLogic):
             def_dice = min(2, max(1, opp_c + def_army))
             exp_a, exp_d = expected_round_losses(atk_dice, def_dice, atk_canon, def_canon)
             threat = self._opp_threat_score(def_p, tgt_c)
+            capture_val = self._my_continent_gain_value(tgt_c) if lvl >= 2 else 0.0
             src_prot = self._my_continent_protection_value(src_c)
 
             if act == "continue_attack":
-                # Never keep rolling 1 die vs 2 dice unless opponent is at Match Point!
-                if atk_dice == 1 and def_dice >= 2 and threat < 180.0:
-                    return 20.0
-                # Protect a near-domination source stack if we have no army shield left and odds aren't dominant
-                if atk_army == 0 and src_prot >= 120.0 and exp_a > 0.65 and threat < 180.0:
-                    return 35.0
-                score = 72.0 + (exp_d - exp_a) * 85.0
+                if lvl == 1:
+                    return 76.0 if atk_dice >= def_dice else 52.0
+                if capture_val >= 250.0 and atk_dice >= 2:
+                    return 210.0  # Press for the winning Domination Coin!
+                if atk_dice == 1 and def_dice >= 2 and threat < 180.0 and capture_val < 200.0:
+                    return 18.0
+                if atk_army == 0 and src_prot >= 120.0 and exp_a > 0.65 and threat < 180.0 and capture_val < 200.0:
+                    return 30.0
+                score = 72.0 + (exp_d - exp_a) * 85.0 + capture_val * (0.18 if lvl == 3 else 0.10)
                 if opp_c == 1 and def_army == 0 and atk_dice >= 2:
-                    score += 36.0  # Finish them!
+                    score += 38.0
                 if threat >= 120.0:
                     score += 45.0
                 return score
@@ -880,52 +973,65 @@ class RiskGameLogic(BaseGameLogic):
         # ---- 5. SELECT ACTION: STRATEGY CARDS ----
         if act == "strategy":
             strat = move.get("strategy")
+            best_atk_val, best_atk_opp, _ = self._best_potential_attack_target()
             if strat == "Backup":
-                # Almost always play immediately before attacking so we can get domination coin or 3rd attack die!
-                return 175.0
+                # Free +2 Continent draw before attacking (always strictly dominates attacking first!)
+                return 420.0 if lvl >= 2 else 120.0
             if strat == "Destroy":
                 tgt_id = int(move.get("target_index", 0))
                 tgt_c = str(move.get("target_continent", ""))
                 opp = self._get_player_dict(tgt_id)
                 threat = self._opp_threat_score(opp, tgt_c)
-                return 115.0 + threat * 0.55
+                if lvl == 1:
+                    return 110.0
+                return (390.0 if threat >= 120.0 else 210.0) + threat * 0.55
             if strat == "Spy":
                 tgt_id = int(move.get("target_index", 0))
                 opp = self._get_player_dict(tgt_id)
                 s_cnt = int(opp.get("strategies_count", 0))
-                # Play Spy BEFORE attacking to steal opponent's Cancel/Army/Canon!
-                return 142.0 if s_cnt >= 1 else 108.0
+                if lvl == 1:
+                    return 108.0
+                # Play Spy BEFORE attacking target opponent so we steal Cancel/Army/Canon first!
+                if lvl == 3 and tgt_id == best_atk_opp and not self.attacked_this_turn and s_cnt >= 1:
+                    return 405.0
+                return 148.0 if s_cnt >= 1 else 110.0
             if strat == "Bomb":
                 tgt_id = int(move.get("target_index", 0))
                 opp = self._get_player_dict(tgt_id)
                 s_cnt = int(opp.get("strategies_count", 0))
+                if lvl == 1:
+                    return 104.0
+                # Strip 2 tactics BEFORE assaulting a defender holding cards!
+                if lvl == 3 and tgt_id == best_atk_opp and not self.attacked_this_turn and s_cnt >= 2:
+                    return 398.0
                 if s_cnt >= 2:
-                    return 152.0  # Full 2-card strip!
+                    return 162.0
                 if s_cnt == 1:
                     return 102.0
-                return 122.0  # Destroys 1 continent card when opponent has 0 strategies!
+                return 126.0
             if strat == "Expand":
-                # Check if ignoring adjacency unlocks a high-value non-adjacent target (or we have no good adjacent attacks)
+                if lvl == 1:
+                    return 92.0
                 best_non_adj = 0.0
                 for opp in self._get_active_opponents():
                     opp_conts = opp.get("continents", {}) if isinstance(opp.get("continents"), dict) else {}
                     for c, cnt in opp_conts.items():
                         if int(cnt) > 0:
-                            best_non_adj = max(best_non_adj, self._opp_threat_score(opp, c))
-                if not self._has_good_adjacent_attack() and best_non_adj >= 60.0:
-                    return 148.0
-                if my_total_c <= 4 or best_non_adj >= 120.0:
-                    return 134.0
-                return 88.0
+                            best_non_adj = max(best_non_adj, self._opp_threat_score(opp, c) + self._my_continent_gain_value(c) * 0.65)
+                if not self._has_good_adjacent_attack() and best_non_adj >= 65.0:
+                    return 152.0
+                if my_total_c <= 4 or best_non_adj >= 135.0:
+                    return 138.0
+                return 86.0
             if strat == "Army":
                 if my_total_c == 0:
-                    return 165.0
+                    return 170.0
                 min_gap_now = min(
                     (self._continent_domination_gap(self.my_continents, self.my_tokens, c) for c in ALL_CONTINENTS),
                     default=5,
                 )
                 if min_gap_now <= 1 and my_army_cnt >= 3:
-                    return 126.0  # Push for immediate Domination Coin!
+                    return 128.0
                 return 96.0 if my_army_cnt >= 4 else 15.0
 
         # ---- 6. SELECT ACTION: DECLARE ATTACK ----
@@ -938,47 +1044,54 @@ class RiskGameLogic(BaseGameLogic):
             opp_c = int((opp.get("continents") or {}).get(tgt_c, 1))
             opp_s_cnt = int(opp.get("strategies_count", 0))
 
-            # Estimate realistic dice if we commit up to 2 Army cards
             planned_army = min(my_army_cnt, max(0, 3 - my_c))
             atk_dice = min(3, my_c + planned_army)
-            est_def_dice = min(2, opp_c + (1 if (opp_c == 1 and opp_s_cnt >= 2) else 0))
-            has_canon = 1 if (self.pending_attacker_canon_bonus > 0 or self._count_my_strategy("Canon") > 0) else 0
+            est_def_dice = min(2, opp_c + (1 if (opp_c == 1 and opp_s_cnt >= 2 and lvl >= 2) else 0))
+            has_canon = 1 if (self.pending_attacker_canon_bonus > 0 or (self._count_my_strategy("Canon") > 0 and lvl >= 2)) else 0
             exp_a, exp_d = expected_round_losses(atk_dice, est_def_dice, has_canon, 0)
 
             threat = self._opp_threat_score(opp, tgt_c)
+            capture_val = self._my_continent_gain_value(tgt_c) if lvl >= 2 else 0.0
             src_prot = self._my_continent_protection_value(src_c)
 
-            # Base EV score (Pass Turn is ~68.0 because passing gives 1 free Strategy card!)
-            score = 68.0 + (exp_d - exp_a) * 84.0 + threat * 0.45
+            if lvl == 1:
+                # Casual: attacks mostly based on dice count advantage
+                return 64.0 + (atk_dice - opp_c) * 18.0 + (22.0 if opp_c == 1 else 0.0)
 
-            # Finishing off a lone 1-card enemy continent is very clean
+            # Level 2 & Level 3: EV + Threat Denial + Official Capture-Card Gain!
+            capture_weight = 0.55 if lvl == 3 else 0.36
+            score = 68.0 + (exp_d - exp_a) * 86.0 + threat * 0.46 + capture_val * capture_weight
+
+            # Massive priority for lethal capture (completing our 2nd Domination Coin!)
+            if lvl == 3 and capture_val >= 250.0 and atk_dice >= 2:
+                score += 95.0
+
             if opp_c == 1 and atk_dice >= 2:
-                score += 26.0
+                score += 28.0
 
-            # When the central Continent deck is running low/empty, combat returns cards to the deck and breaks stalemates!
+            # Deck-exhaustion anti-stalemate pressure
             if self.continent_deck_count == 0:
-                score += 36.0
+                score += 42.0 if lvl == 3 else 34.0
             elif self.continent_deck_count <= 8:
-                score += 16.0
+                score += 20.0 if lvl == 3 else 14.0
 
-            # Avoid risking our own near-domination continent unless we have army shields or opponent is at Match Point
-            if src_prot >= 115.0 and planned_army == 0 and threat < 180.0 and self.continent_deck_count > 0:
-                score -= 52.0
-            elif atk_dice == 1 and has_canon == 0 and threat < 165.0 and self.continent_deck_count > 0:
-                # Never take a losing 1-die coinflip (41.7% vs 1d, 25.5% vs 2d) instead of passing for a free Strategy card
-                score -= 42.0 if opp_c == 1 else 68.0
+            # Protect our own near-domination source stack unless we have army shields or lethal opportunity
+            if src_prot >= 115.0 and planned_army == 0 and threat < 180.0 and capture_val < 220.0 and self.continent_deck_count > 0:
+                score -= 54.0
+            elif atk_dice == 1 and has_canon == 0 and threat < 165.0 and capture_val < 200.0 and self.continent_deck_count > 0:
+                score -= 44.0 if opp_c == 1 else 70.0
 
-            # Slight caution if defender has many hidden strategy cards (could hold Cancel/Army)
-            if opp_s_cnt >= 3 and threat < 120.0:
-                score -= 8.0
+            if opp_s_cnt >= 3 and threat < 120.0 and capture_val < 150.0:
+                score -= 10.0
 
             return score
 
         # ---- 7. PASS TURN (Grants +1 Free Strategy Card if we didn't attack!) ----
         if act == "pass":
-            # Passing without attacking gives a free Strategy card — strong play when no favorable attack exists!
+            if lvl == 1:
+                return 58.0
             if not self.attacked_this_turn:
-                return 72.0 if my_strat_cnt <= 2 else 64.0
+                return 74.0 if my_strat_cnt <= 2 else 64.0
             return 50.0
 
         return 0.0
@@ -990,8 +1103,11 @@ class RiskGameLogic(BaseGameLogic):
         if len(legal_moves) == 1:
             return legal_moves[0]
 
-        # Level 1: casual (noise 22), Level 2 (Classic Rank): sharp & accurate (noise 3.5), Level 3: optimal (0)
-        noise = 22.0 if self.level == 1 else (3.5 if self.level == 2 else 0.0)
+        lvl = self._lvl()
+        # Level 1: casual heuristics + natural variance (14.0)
+        # Level 2: tactical exact EV + light human variety (3.5)
+        # Level 3: grandmaster optimal play (0.0)
+        noise = 14.0 if lvl == 1 else (3.5 if lvl == 2 else 0.0)
         scored = [
             (self._score_move(m) + (random.uniform(-noise, noise) if noise > 0 else 0.0), m)
             for m in legal_moves
@@ -1039,7 +1155,7 @@ class RiskGameLogic(BaseGameLogic):
 
     def format_state(self) -> str:
         return (
-            f"[Risk] Turn: P{self.current_turn} | State: {self.game_state} | "
+            f"[Risk-L{self._lvl()}] Turn: P{self.current_turn} | State: {self.game_state} | "
             f"Tokens: {self.my_tokens} | Continents: {sum(self.my_continents.values())} | "
             f"Strategies: {len(self.my_strategies)}"
         )

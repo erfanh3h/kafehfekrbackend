@@ -208,12 +208,17 @@ class RiskGameSession(BaseMultiplayerGameSession):
             self.timer.stop(False)
             token_events = list(getattr(self.game_controller, 'last_token_events', []))
             self.game_controller.last_token_events = []
+            public_drawn_continents = [
+                c for c in (draw_result or [])
+                if c in ("Asia", "NorthAmerica", "Europe", "Africa", "Australia", "SouthAmerica")
+            ]
             is_ended, winner_id = self.game_controller.check_end_game()
             await self.send_command(
                 commands.Draw_Result,
                 {
                     'gamer_id': gamer_id,
                     'draw_type': draw_type,
+                    'drawn_continents': public_drawn_continents,
                     'new_data': self.game_controller.players_data[gamer_id - 1].to_global_json(),
                     'players_data': [p.to_global_json() for p in self.game_controller.players_data],
                     'tokens': list(self.game_controller.tokens),
@@ -363,7 +368,11 @@ class RiskGameSession(BaseMultiplayerGameSession):
         # 1. If player timed out in DRAW phase, auto-draw 1 Continent + 1 Strategy and pass turn
         if state in (RiskGameState.STARTGAME, RiskGameState.DRAW):
             self._first_turn_started = True
-            self.game_controller.draw_handler.draw_card(3, cur_turn - 1)
+            drawn_timeout = self.game_controller.draw_handler.draw_card(3, cur_turn - 1)
+            public_drawn_continents = [
+                c for c in (drawn_timeout or [])
+                if c in ("Asia", "NorthAmerica", "Europe", "Africa", "Australia", "SouthAmerica")
+            ]
             self.game_controller.game_state = RiskGameState.SELECTACTION
             is_ended, winner_id = self.game_controller.check_end_game()
             token_events = list(getattr(self.game_controller, 'last_token_events', []))
@@ -375,6 +384,7 @@ class RiskGameSession(BaseMultiplayerGameSession):
                     {
                         'gamer_id': cur_turn,
                         'draw_type': 3,
+                        'drawn_continents': public_drawn_continents,
                         'new_data': self.game_controller.players_data[cur_turn - 1].to_global_json(),
                         'players_data': [p.to_global_json() for p in self.game_controller.players_data],
                         'tokens': list(self.game_controller.tokens),
@@ -407,6 +417,7 @@ class RiskGameSession(BaseMultiplayerGameSession):
                         'gamer_id': cur_turn,
                         'count': 0,
                         'target_index': self.game_controller.attack_handler.target_id,
+                        'active_attack': self.game_controller.attack_handler.to_active_dict(),
                         'players_data': [p.to_global_json() for p in self.game_controller.players_data],
                         'continents': len(self.game_controller.continents),
                         'strategies': len(self.game_controller.strategies),
