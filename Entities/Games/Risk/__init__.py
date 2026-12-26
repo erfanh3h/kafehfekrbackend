@@ -480,21 +480,31 @@ class RiskGameClass(BaseMultiPlayerGameClass):
                 effect_summary["token_events"] = self.update_domination_tokens()
 
         elif strat == RiskStrategyModel.CANON:
-            player.remove_strategy(strat)
-            self.discarded_strategies.append(strat)
-            if self.attack_handler.is_attack_active:
-                if gamer_id == (self.attack_handler.source_id + 1):
-                    self.attack_handler.attacker_canon_bonus += 1
-                    effect_summary["canon_role"] = "attacker"
-                elif gamer_id == self.attack_handler.target_id:
-                    self.attack_handler.defender_canon_bonus += 1
-                    effect_summary["canon_role"] = "defender"
-                effect_summary["attacker_canon_bonus"] = self.attack_handler.attacker_canon_bonus
-                effect_summary["defender_canon_bonus"] = self.attack_handler.defender_canon_bonus
-            else:
-                self.pending_attacker_canon_bonus += 1
+            if not self.attack_handler.is_attack_active:
+                return None
+            atk_gid = self.attack_handler.source_id + 1
+            def_gid = self.attack_handler.target_id
+            if gamer_id == atk_gid and self.game_state in (
+                RiskGameState.DECLAREATTACK,
+                RiskGameState.ATTACKERARMY,
+                RiskGameState.ATTACK,
+            ):
+                player.remove_strategy(strat)
+                self.discarded_strategies.append(strat)
+                self.attack_handler.attacker_canon_bonus += 1
                 effect_summary["canon_role"] = "attacker"
-                effect_summary["pending_attacker_canon_bonus"] = self.pending_attacker_canon_bonus
+            elif gamer_id == def_gid and self.game_state in (
+                RiskGameState.DEFENDERARMY,
+                RiskGameState.ATTACK,
+            ):
+                player.remove_strategy(strat)
+                self.discarded_strategies.append(strat)
+                self.attack_handler.defender_canon_bonus += 1
+                effect_summary["canon_role"] = "defender"
+            else:
+                return None
+            effect_summary["attacker_canon_bonus"] = self.attack_handler.attacker_canon_bonus
+            effect_summary["defender_canon_bonus"] = self.attack_handler.defender_canon_bonus
             effect_summary["canon_bonus"] = 1
 
         elif strat == RiskStrategyModel.CANCEL:
@@ -511,29 +521,39 @@ class RiskGameClass(BaseMultiPlayerGameClass):
                 # Once dice rolling has started, players can no longer add new Army cards to the battle!
                 if self.attack_handler.battle_started:
                     return None
-                if gamer_id == (self.attack_handler.source_id + 1) and self.game_state in (RiskGameState.DECLAREATTACK, RiskGameState.ATTACKERARMY):
+                atk_id = self.attack_handler.source_id + 1
+                def_id = self.attack_handler.target_id
+                if gamer_id == atk_id and self.game_state in (RiskGameState.DECLAREATTACK, RiskGameState.ATTACKERARMY):
                     added = self.attack_handler.add_attacker_army(1, gamer_id, commit=False)
                     if added <= 0:
                         return None
                     effect_summary["army_added"] = "Attacker"
                     effect_summary["attacker_army"] = self.attack_handler.source_army
-                elif gamer_id == self.attack_handler.target_id and self.game_state == RiskGameState.DEFENDERARMY:
+                elif gamer_id == def_id and self.game_state == RiskGameState.DEFENDERARMY:
                     added = self.attack_handler.add_defender_army(1, gamer_id, commit=False)
                     if added <= 0:
                         return None
                     effect_summary["army_added"] = "Defender"
                     effect_summary["defender_army"] = self.attack_handler.target_army
+                elif gamer_id not in (atk_id, def_id) and self.game_state in (
+                    RiskGameState.DECLAREATTACK,
+                    RiskGameState.ATTACKERARMY,
+                    RiskGameState.DEFENDERARMY,
+                ):
+                    req_side = str(data.get("side", data.get("type", "Defender")) if isinstance(data, dict) else "Defender").strip().lower()
+                    side_label = "Defender" if req_side == "defender" else "Attacker"
+                    added = self.attack_handler.add_support_army(1, side_label, gamer_id)
+                    if added <= 0:
+                        return None
+                    effect_summary["army_added"] = side_label
+                    effect_summary["supporter_id"] = gamer_id
+                    effect_summary["attacker_army"] = self.attack_handler.source_army
+                    effect_summary["defender_army"] = self.attack_handler.target_army
                 else:
                     return None
             else:
-                c1 = self.draw_continent_card()
-                if c1 is None:
-                    return None
-                player.remove_strategy(strat)
-                self.discarded_strategies.append(strat)
-                player.add_continent(c1)
-                effect_summary["drawn_continents"] = [c1.value]
-                effect_summary["token_events"] = self.update_domination_tokens()
+                # Rulebook: Army/Troop cards are combat-deployment cards only (before dice roll)
+                return None
 
         self.check_player_eliminations()
         self.check_game_ended()
@@ -584,10 +604,14 @@ class RiskGameClass(BaseMultiPlayerGameClass):
             return self.attack_handler.resolve_attack()
 
         elif command_id == commands.QuestArmy:
-            if self.attack_handler.battle_started:
+            if self.attack_handler.battle_started or not self.attack_handler.is_attack_active:
                 return 0
             q_type = payload.get("type", data.get("type", "Attacker") if isinstance(data, dict) else "Attacker")
             cnt = payload.get("count", data.get("count", 0) if isinstance(data, dict) else 0)
+            atk_id = self.attack_handler.source_id + 1
+            def_id = self.attack_handler.target_id
+            if gamer_id not in (atk_id, def_id):
+                return self.attack_handler.add_support_army(cnt, str(q_type), gamer_id)
             if str(q_type).lower() == "defender":
                 return self.attack_handler.add_defender_army(cnt, gamer_id, commit=False)
             else:
@@ -660,6 +684,7 @@ class RiskGameClass(BaseMultiPlayerGameClass):
                     self.last_surrender_aborted_attack = {
                         "canceled": True,
                         "canceled_by": def_gid,
+                        "attacked_this_turn": True,
                         "attacker_id": atk_gid,
                         "defender_id": def_gid,
                         "source_continent": src_c,
@@ -738,10 +763,15 @@ class RiskGameClass(BaseMultiPlayerGameClass):
                 return False
             if not self.players_data[gamer_id - 1].has_strategy(RiskStrategyModel.ARMY):
                 return False
+            atk_id = self.attack_handler.source_id + 1
+            def_id = self.attack_handler.target_id
+            if self.game_state in (RiskGameState.DECLAREATTACK, RiskGameState.ATTACKERARMY, RiskGameState.DEFENDERARMY):
+                if gamer_id not in (atk_id, def_id):
+                    return True
             if self.game_state in (RiskGameState.DECLAREATTACK, RiskGameState.ATTACKERARMY):
-                return gamer_id == (self.attack_handler.source_id + 1)
+                return gamer_id == atk_id
             if self.game_state == RiskGameState.DEFENDERARMY:
-                return gamer_id == self.attack_handler.target_id
+                return gamer_id == def_id
             return False
 
         if cmd_id in (getattr(commands, "Use_Strategy", "UseStrategy"), commands.Select_Peace):
@@ -752,6 +782,16 @@ class RiskGameClass(BaseMultiPlayerGameClass):
             if self.attack_handler.is_attack_active:
                 is_atk = (gamer_id == (self.attack_handler.source_id + 1))
                 is_def = (gamer_id == self.attack_handler.target_id)
+                if not is_atk and not is_def:
+                    return (
+                        strat == RiskStrategyModel.ARMY
+                        and not self.attack_handler.battle_started
+                        and self.game_state in (
+                            RiskGameState.DECLAREATTACK,
+                            RiskGameState.ATTACKERARMY,
+                            RiskGameState.DEFENDERARMY,
+                        )
+                    )
                 if self.game_state in (RiskGameState.DECLAREATTACK, RiskGameState.ATTACKERARMY):
                     if not is_atk:
                         return False
@@ -772,12 +812,13 @@ class RiskGameClass(BaseMultiPlayerGameClass):
                 return False
             if self.current_turn != gamer_id:
                 return False
-            if strat == RiskStrategyModel.CANCEL:
+            # Rulebook timing: Cancel (defense), Canon (combat), Army (combat setup) cannot be played outside combat
+            if strat in (RiskStrategyModel.CANCEL, RiskStrategyModel.CANON, RiskStrategyModel.ARMY):
                 return False
             if self.game_state not in (RiskGameState.DRAWRESULT, RiskGameState.SELECTACTION, RiskGameState.ACTIONRESULT):
                 return False
             has_continent_deck = (len(self.continents) > 0 or len(self.discarded_continents) > 0)
-            if strat in (RiskStrategyModel.ARMY, RiskStrategyModel.BACKUP) and not has_continent_deck:
+            if strat == RiskStrategyModel.BACKUP and not has_continent_deck:
                 return False
             if strat == RiskStrategyModel.EXPAND and not has_continent_deck and self.ignore_adjacency:
                 return False

@@ -181,12 +181,42 @@ class RiskAttackHandler:
             self.defender_committed = True
         return actual
 
+    def add_support_army(self, count: int, side: str, gamer_id: int) -> int:
+        """
+        Official Risk Strike 3-4 player rule: before dice rolling starts, non-participating
+        active players may contribute Army cards to EITHER the Attacker or Defender side.
+        """
+        if not self.is_attack_active or self.battle_started:
+            return 0
+        if not (1 <= gamer_id <= len(self.game.players_data)):
+            return 0
+        if gamer_id not in self.game.active_player_indexes:
+            return 0
+        side_norm = str(side or "").strip().lower()
+        if side_norm not in ("attacker", "defender"):
+            return 0
+        player = self.game.players_data[gamer_id - 1]
+        req = self._parse_nonneg_int(count)
+        avail = player.count_strategy(RiskStrategyModel.ARMY)
+        actual = min(req, avail)
+        if actual <= 0:
+            return 0
+        for _ in range(actual):
+            player.remove_strategy(RiskStrategyModel.ARMY)
+            self.game.discarded_strategies.append(RiskStrategyModel.ARMY)
+        if side_norm == "defender":
+            self.target_army += actual
+        else:
+            self.source_army += actual
+        return actual
+
     def stop_attack(self) -> dict:
         if not self.is_attack_active:
             return self.last_battle_result or {}
         stopped_summary = {
             "canceled": False,
             "stopped": True,
+            "attacked_this_turn": True,
             "attacker_id": self.source_id + 1,
             "defender_id": self.target_id,
             "source_continent": self.source_continent.value,
@@ -231,6 +261,7 @@ class RiskAttackHandler:
         canceled_summary = {
             "canceled": True,
             "canceled_by": gamer_id,
+            "attacked_this_turn": True,
             "attacker_id": self.source_id + 1,
             "defender_id": self.target_id,
             "source_continent": self.source_continent.value,
@@ -339,6 +370,7 @@ class RiskAttackHandler:
         result = {
             "canceled": False,
             "stopped": False,
+            "attacked_this_turn": True,
             "attacker_id": self.source_id + 1,
             "defender_id": self.target_id,
             "source_continent": src_c,

@@ -169,6 +169,7 @@ class RiskGameSession(BaseMultiplayerGameSession):
         payload["continents"] = len(self.game_controller.continents)
         payload["strategies"] = len(self.game_controller.strategies)
         payload["game_state"] = self.game_controller.game_state.value
+        payload["attacked_this_turn"] = bool(self.game_controller.attacked_this_turn)
         payload["is_game_finished"] = is_ended
         payload["winner"] = self.game_controller.get_game_winner() if is_ended else 0
         await self._sync_all_private_user_data_async()
@@ -306,16 +307,20 @@ class RiskGameSession(BaseMultiplayerGameSession):
             added = await self.game_controller.recieve_data(cmd_id, data, gamer_id)
             if added <= 0:
                 return
-            q_type = payload.get('type', data.get('type', 'Attacker'))
+            q_type = str(payload.get('type', data.get('type', 'Attacker')))
+            side_norm = 'Defender' if q_type.strip().lower() == 'defender' else 'Attacker'
             await self._sync_all_private_user_data_async()
             await self.send_command(
                 commands.QuestArmy,
                 {
                     'gamer_id': gamer_id,
-                    'type': q_type,
+                    'supporter_id': gamer_id,
+                    'type': side_norm,
                     'count': added,
                     'attacker_army': self.game_controller.attack_handler.source_army,
                     'defender_army': self.game_controller.attack_handler.target_army,
+                    'active_attack': self.game_controller.attack_handler.to_active_dict(),
+                    'game_state': self.game_controller.game_state.value,
                     'players_data': [p.to_global_json() for p in self.game_controller.players_data],
                     'continents': len(self.game_controller.continents),
                     'strategies': len(self.game_controller.strategies),

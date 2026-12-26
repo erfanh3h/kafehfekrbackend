@@ -159,17 +159,23 @@ class RiskGameLogic(BaseGameLogic):
         self._last_event_cmd: str = ""
 
     def get_continuation_delay(self, cmd_id: str = "") -> float:
-        """Natural human-like pauses between Risk Strike actions."""
+        """Deliberate, human-readable pauses so players can follow every Risk Strike action."""
         c = cmd_id or self._last_event_cmd
-        if c == "RollResult":
-            return round(random.uniform(2.1, 2.6), 2)
-        if c in ("DeclareAttack", "AttackArmy"):
-            return round(random.uniform(1.35, 1.85), 2)
+        if c in ("Attack", "RollResult"):
+            return round(random.uniform(3.2, 3.9), 2)
+        if c == "CancelAttack":
+            return round(random.uniform(2.6, 3.2), 2)
+        if c == "DeclareAttack":
+            return round(random.uniform(2.0, 2.6), 2)
+        if c in ("AttackerArmy", "DefenderArmy", "AttackArmy", "QuestArmy"):
+            return round(random.uniform(1.9, 2.5), 2)
         if c == "StrategyResult":
-            return round(random.uniform(1.30, 1.75), 2)
+            return round(random.uniform(2.2, 2.8), 2)
         if c in ("DrawResultPrivate", "DrawResult"):
-            return round(random.uniform(1.15, 1.65), 2)
-        return round(random.uniform(1.1, 1.55), 2)
+            return round(random.uniform(2.0, 2.6), 2)
+        if c == "PassTurn":
+            return round(random.uniform(1.7, 2.2), 2)
+        return round(random.uniform(1.5, 2.0), 2)
 
     def _sync_my_private(self, priv: Dict[str, Any]):
         if not isinstance(priv, dict):
@@ -697,20 +703,7 @@ class RiskGameLogic(BaseGameLogic):
                 moves.append({"action": "strategy", "strategy": "Backup"})
             if self._count_my_strategy("Expand") > 0 and not self.ignore_adjacency and not self.attacked_this_turn:
                 moves.append({"action": "strategy", "strategy": "Expand"})
-            min_my_gap = min(
-                (self._continent_domination_gap(self.my_continents, self.my_tokens, c) for c in ALL_CONTINENTS),
-                default=5,
-            )
-            if (
-                self._count_my_strategy("Army") > 0
-                and self.continent_deck_count > 0
-                and (
-                    sum(self.my_continents.values()) == 0
-                    or self._count_my_strategy("Army") >= 4
-                    or (self._count_my_strategy("Army") >= 3 and min_my_gap <= 1)
-                )
-            ):
-                moves.append({"action": "strategy", "strategy": "Army"})
+            # Rulebook: Army cards are strictly combat-deployment cards (before dice roll), not SelectAction draws.
 
             if self._count_my_strategy("Destroy") > 0:
                 best_destroy = None
