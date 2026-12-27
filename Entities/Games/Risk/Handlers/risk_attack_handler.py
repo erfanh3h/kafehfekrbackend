@@ -37,6 +37,8 @@ class RiskAttackHandler:
         self.target_id: int = 0       # 1-based defender gamer_id
         self.source_army: int = 0     # active ARMY tactic cards committed before battle starts
         self.target_army: int = 0     # active ARMY tactic cards committed before battle starts
+        self.source_active_cards: int = 0  # attacking continent cards active in this battle (captured cards excluded)
+        self.target_active_cards: int = 0  # defending continent cards active in this battle
         self.attacker_canon_bonus: int = 0
         self.defender_canon_bonus: int = 0
         self.is_attack_active: bool = False
@@ -52,6 +54,8 @@ class RiskAttackHandler:
         self.target_continent = RiskContinentModel.ASIA
         self.source_army = 0
         self.target_army = 0
+        self.source_active_cards = 0
+        self.target_active_cards = 0
         self.attacker_canon_bonus = 0
         self.defender_canon_bonus = 0
         self.is_attack_active = False
@@ -108,6 +112,8 @@ class RiskAttackHandler:
         self.target_id = tgt_id_int
         self.source_army = 0
         self.target_army = 0
+        self.source_active_cards = self.game.players_data[self.source_id].continents.get(src_model.value, 0)
+        self.target_active_cards = self.game.players_data[tgt_id_int - 1].continents.get(tgt_model.value, 0)
         self.attacker_canon_bonus = self.game.pending_attacker_canon_bonus
         self.game.pending_attacker_canon_bonus = 0
         self.defender_canon_bonus = 0
@@ -129,6 +135,8 @@ class RiskAttackHandler:
             "target_continent": self.target_continent.value,
             "attacker_army": self.source_army,
             "defender_army": self.target_army,
+            "attacker_active_cards": self.source_active_cards,
+            "defender_active_cards": self.target_active_cards,
             "attacker_canon_bonus": self.attacker_canon_bonus,
             "defender_canon_bonus": self.defender_canon_bonus,
             "battle_started": self.battle_started,
@@ -302,8 +310,8 @@ class RiskAttackHandler:
         src_c = self.source_continent.value
         tgt_c = self.target_continent.value
 
-        atk_cards = attacker.continents.get(src_c, 0)
-        def_cards = defender.continents.get(tgt_c, 0)
+        atk_cards = self.source_active_cards
+        def_cards = self.target_active_cards
 
         # Official Risk Strike Dice Limits:
         # Total combat dice = participating continent cards + active troop (Army) cards
@@ -334,6 +342,7 @@ class RiskAttackHandler:
         self.source_army -= atk_army_lost
         rem_atk_casualties = atk_casualties - atk_army_lost
         actual_atk_c_loss = attacker.remove_continent(self.source_continent, rem_atk_casualties)
+        self.source_active_cards = max(0, self.source_active_cards - actual_atk_c_loss)
         if actual_atk_c_loss > 0:
             self.game.return_continent_cards_to_table(self.source_continent, actual_atk_c_loss)
 
@@ -342,8 +351,11 @@ class RiskAttackHandler:
         self.target_army -= def_army_lost
         rem_def_casualties = def_casualties - def_army_lost
         actual_def_c_loss = defender.remove_continent(self.target_continent, rem_def_casualties)
+        self.target_active_cards = max(0, self.target_active_cards - actual_def_c_loss)
         if actual_def_c_loss > 0:
-            # Official Risk Strike rule: lost defending continent cards are captured directly by the attacker
+            # Official Risk Strike rule: lost defending continent cards are captured directly by the attacker.
+            # Captured cards are NOT active in this battle (rulebook: a continent card claimed during battle
+            # cannot be used as an active card in that battle), so source_active_cards is intentionally unchanged.
             attacker.add_continent(self.target_continent, actual_def_c_loss)
 
         total_atk_loss = atk_army_lost + actual_atk_c_loss
@@ -351,8 +363,8 @@ class RiskAttackHandler:
         # Only the attacker's surrendered continent cards return to the table deck
         returned_to_table = actual_atk_c_loss
 
-        rem_atk_c = attacker.continents.get(src_c, 0)
-        rem_def_c = defender.continents.get(tgt_c, 0)
+        rem_atk_c = self.source_active_cards
+        rem_def_c = self.target_active_cards
         conquered = (rem_def_c == 0 and actual_def_c_loss > 0)
 
         token_events = self.game.update_domination_tokens(
@@ -381,6 +393,8 @@ class RiskAttackHandler:
             "defender_canon_used": def_canon_used,
             "attacker_army": self.source_army,
             "defender_army": self.target_army,
+            "attacker_active_cards": self.source_active_cards,
+            "defender_active_cards": self.target_active_cards,
             "attacker_losses": total_atk_loss,
             "defender_losses": total_def_loss,
             "attacker_army_losses": atk_army_lost,

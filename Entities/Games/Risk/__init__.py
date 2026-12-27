@@ -56,7 +56,7 @@ class RiskGameClass(BaseMultiPlayerGameClass):
         self.discarded_continents.clear()
         self.tokens.clear()
 
-        # Official 38 Strategy / Tactic Cards
+        # Official 40 Strategy / Tactic Cards
         for _ in range(18):
             self.strategies.append(RiskStrategyModel.ARMY)
         for _ in range(4):
@@ -130,6 +130,8 @@ class RiskGameClass(BaseMultiPlayerGameClass):
         # Official Risk Strike Setup:
         # Each player starts with 3 Continent cards and 3 Strategy cards;
         # Non-starting players (index != 0) receive 1 extra Strategy card (4 Strategy cards total).
+        # In a two-player game, the player who does not go first also draws an additional
+        # Continent card (4 Continent cards total).
         for index, player_data in enumerate(self.players_data):
             for _ in range(3):
                 c_card = self.draw_continent_card()
@@ -142,6 +144,10 @@ class RiskGameClass(BaseMultiPlayerGameClass):
                 extra_s = self.draw_strategy_card()
                 if extra_s is not None:
                     player_data.add_strategy(extra_s)
+                if self.players_count == 2:
+                    extra_c = self.draw_continent_card()
+                    if extra_c is not None:
+                        player_data.add_continent(extra_c)
 
         # Ensure no player starts Turn 0 with 3 identical continent cards (so no continent starts pre-dominated)
         for p in self.players_data:
@@ -597,6 +603,7 @@ class RiskGameClass(BaseMultiPlayerGameClass):
             if payload.get("cancel") or (isinstance(data, dict) and data.get("cancel")):
                 if self.attack_handler.cancel_attack_by_card(gamer_id):
                     return self.attack_handler.last_battle_result
+                return None
             if self.attack_handler.battle_started:
                 return None
             cnt = payload.get("count", data.get("count", 0) if isinstance(data, dict) else 0)
@@ -629,11 +636,6 @@ class RiskGameClass(BaseMultiPlayerGameClass):
                 self.attack_handler.is_attack_active
                 and self.attack_handler.battle_started
                 and gamer_id == (self.attack_handler.source_id + 1)
-                and (
-                    payload.get("stop")
-                    or (isinstance(data, dict) and data.get("stop"))
-                    or not self.players_data[gamer_id - 1].has_strategy(RiskStrategyModel.CANCEL)
-                )
             ):
                 return self.attack_handler.stop_attack()
             if self.attack_handler.cancel_attack_by_card(gamer_id):
@@ -728,14 +730,14 @@ class RiskGameClass(BaseMultiPlayerGameClass):
         payload = data.get("data") if isinstance(data.get("data"), dict) else data
 
         if cmd_id == commands.DefenderArmy:
-            if (
-                self.attack_handler.is_attack_active
-                and gamer_id == self.attack_handler.target_id
-                and self.game_state in (RiskGameState.DEFENDERARMY, RiskGameState.ATTACK)
-                and (payload.get("cancel") or (isinstance(data, dict) and data.get("cancel")))
-                and self.players_data[gamer_id - 1].has_strategy(RiskStrategyModel.CANCEL)
-            ):
-                return True
+            wants_cancel = bool(payload.get("cancel") or (isinstance(data, dict) and data.get("cancel")))
+            if wants_cancel:
+                return (
+                    self.attack_handler.is_attack_active
+                    and gamer_id == self.attack_handler.target_id
+                    and self.game_state in (RiskGameState.DEFENDERARMY, RiskGameState.ATTACK)
+                    and self.players_data[gamer_id - 1].has_strategy(RiskStrategyModel.CANCEL)
+                )
             return (
                 self.attack_handler.is_attack_active
                 and not self.attack_handler.battle_started
